@@ -17,9 +17,8 @@ limitations under the License.
 package spreadconstraint
 
 import (
+	"fmt"
 	"math"
-
-	"k8s.io/utils/ptr"
 
 	clusterv1alpha1 "github.com/karmada-io/karmada/pkg/apis/cluster/v1alpha1"
 	policyv1alpha1 "github.com/karmada-io/karmada/pkg/apis/policy/v1alpha1"
@@ -92,6 +91,13 @@ type ClusterDetailInfo struct {
 	//AllocatableReplicas the max allocatable replicas in the cluster
 	AllocatableReplicas int32
 }
+
+// String returns a human-readable representation of the cluster detail info.
+func (c ClusterDetailInfo) String() string {
+	return fmt.Sprintf("%s(score=%d, availableReplicas=%d, overflowOrder=%d)", c.Name, c.Score, c.AvailableReplicas, c.OverflowOrder)
+}
+
+var _ fmt.Stringer = &ClusterDetailInfo{}
 
 // GroupClustersWithScore groups cluster base provider/region/zone/cluster
 func GroupClustersWithScore(
@@ -365,7 +371,7 @@ func (info *GroupClustersInfo) generateClustersInfo(clustersScore framework.Clus
 
 	sortClusters(info.Clusters, func(i *ClusterDetailInfo, j *ClusterDetailInfo) *bool {
 		if i.AvailableReplicas != j.AvailableReplicas {
-			return ptr.To(i.AvailableReplicas > j.AvailableReplicas)
+			return new(i.AvailableReplicas > j.AvailableReplicas)
 		}
 		return nil
 	})

@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -253,7 +254,7 @@ func TestVerifyResourceInterpreterContext(t *testing.T) {
 				Response: &configv1alpha1.ResourceInterpreterResponse{
 					UID:        uid,
 					Successful: true,
-					Replicas:   ptr.To(int32(3)),
+					Replicas:   new(int32(3)),
 				},
 			},
 			wantError:   false,
@@ -272,7 +273,7 @@ func TestVerifyResourceInterpreterContext(t *testing.T) {
 				Response: &configv1alpha1.ResourceInterpreterResponse{
 					UID:        "wrong-uid",
 					Successful: true,
-					Replicas:   ptr.To(int32(3)),
+					Replicas:   new(int32(3)),
 				},
 			},
 			wantError: true,
@@ -390,6 +391,29 @@ func TestVerifyResourceInterpreterContextByOperation(t *testing.T) {
 			},
 		},
 		{
+			name:      "interpret pod selector with valid response",
+			operation: configv1alpha1.InterpreterOperationInterpretPodSelector,
+			response: &configv1alpha1.ResourceInterpreterResponse{
+				UID:         types.UID(testUID),
+				Successful:  true,
+				PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "nginx"}},
+			},
+			checkFunc: func(t *testing.T, attr *ResponseAttributes) {
+				assert.Equal(t, &metav1.LabelSelector{MatchLabels: map[string]string{"app": "nginx"}}, attr.PodSelector)
+			},
+		},
+		{
+			name:      "interpret pod selector with nil selector",
+			operation: configv1alpha1.InterpreterOperationInterpretPodSelector,
+			response: &configv1alpha1.ResourceInterpreterResponse{
+				UID:        types.UID(testUID),
+				Successful: true,
+			},
+			checkFunc: func(t *testing.T, attr *ResponseAttributes) {
+				assert.Nil(t, attr.PodSelector)
+			},
+		},
+		{
 			name:      "interpret dependency with valid response",
 			operation: configv1alpha1.InterpreterOperationInterpretDependency,
 			response: &configv1alpha1.ResourceInterpreterResponse{
@@ -454,7 +478,7 @@ func TestVerifyResourceInterpreterContextByOperation(t *testing.T) {
 			response: &configv1alpha1.ResourceInterpreterResponse{
 				UID:        types.UID(testUID),
 				Successful: true,
-				Healthy:    ptr.To(true),
+				Healthy:    new(true),
 			},
 			checkFunc: func(t *testing.T, attr *ResponseAttributes) {
 				require.NotNil(t, attr.Healthy)

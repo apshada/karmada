@@ -44,6 +44,7 @@ import (
 
 	clusterv1alpha1 "github.com/karmada-io/karmada/pkg/apis/cluster/v1alpha1"
 	policyv1alpha1 "github.com/karmada-io/karmada/pkg/apis/policy/v1alpha1"
+	"github.com/karmada-io/karmada/pkg/events"
 	"github.com/karmada-io/karmada/pkg/karmadactl/cordon"
 	"github.com/karmada-io/karmada/pkg/karmadactl/options"
 	cmdutil "github.com/karmada-io/karmada/pkg/karmadactl/util"
@@ -57,6 +58,8 @@ import (
 const (
 	karmadactlTimeout        = time.Second * 10
 	PropagationPolicyPattern = `propagationpolicy\.policy\.karmada\.io\/([a-zA-Z0-9\-]+)`
+	// metricsCreationDelay defines the maximum time metrics not yet available for pod.
+	metricsCreationDelay = 2 * time.Minute
 )
 
 var _ = ginkgo.Describe("Karmadactl promote testing", func() {
@@ -211,6 +214,11 @@ var _ = ginkgo.Describe("Karmadactl promote testing", func() {
 					return err1 == nil && err2 == nil
 				}, pollTimeout, pollInterval).Should(gomega.Equal(true))
 			})
+			ginkgo.By(fmt.Sprintf("wait for SyncImpersonationConfigSucceed event on cluster(%s)", member1), func() {
+				framework.WaitEventFitWith(kubeClient, "default", member1, func(event corev1.Event) bool {
+					return event.Reason == events.EventReasonSyncImpersonationConfigSucceed
+				})
+			})
 		})
 
 	})
@@ -331,6 +339,12 @@ var _ = framework.SerialDescribe("Karmadactl join/unjoin testing", ginkgo.Labels
 				_, err := cmd.ExecOrDie()
 				gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 			})
+
+			ginkgo.By(fmt.Sprintf("wait for CreateExecutionSpaceSucceed event on cluster(%s)", clusterName), func() {
+				framework.WaitEventFitWith(kubeClient, "default", clusterName, func(event corev1.Event) bool {
+					return event.Reason == events.EventReasonCreateExecutionSpaceSucceed
+				})
+			})
 		})
 
 		ginkgo.BeforeEach(func() {
@@ -424,12 +438,20 @@ var _ = framework.SerialDescribe("Karmadactl cordon/uncordon testing", ginkgo.La
 			_, err := cmd.ExecOrDie()
 			gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 		})
+
+		ginkgo.By(fmt.Sprintf("wait for CreateExecutionSpaceSucceed event on cluster(%s)", clusterName), func() {
+			framework.WaitEventFitWith(kubeClient, "default", clusterName, func(event corev1.Event) bool {
+				return event.Reason == events.EventReasonCreateExecutionSpaceSucceed
+			})
+		})
+
 		// When a newly joined cluster is unready at the beginning, the scheduler will ignore it.
 		ginkgo.By(fmt.Sprintf("wait cluster %s ready", clusterName), func() {
 			framework.WaitClusterFitWith(controlPlaneClient, clusterName, func(cluster *clusterv1alpha1.Cluster) bool {
 				return meta.IsStatusConditionPresentAndEqual(cluster.Status.Conditions, clusterv1alpha1.ClusterConditionReady, metav1.ConditionTrue)
 			})
 		})
+
 		ginkgo.DeferCleanup(func() {
 			ginkgo.By(fmt.Sprintf("Unjoinning cluster: %s", clusterName), func() {
 				cmd := framework.NewKarmadactlCommand(kubeconfig, karmadaContext, karmadactlPath, "", 5*options.DefaultKarmadactlCommandDuration,
@@ -437,6 +459,13 @@ var _ = framework.SerialDescribe("Karmadactl cordon/uncordon testing", ginkgo.La
 				_, err := cmd.ExecOrDie()
 				gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 			})
+
+			ginkgo.By(fmt.Sprintf("wait for RemoveExecutionSpaceSucceed event on cluster(%s)", clusterName), func() {
+				framework.WaitEventFitWith(kubeClient, "default", clusterName, func(event corev1.Event) bool {
+					return event.Reason == events.EventReasonRemoveExecutionSpaceSucceed
+				})
+			})
+
 			ginkgo.By(fmt.Sprintf("Deleting clusters: %s", clusterName), func() {
 				err := deleteCluster(clusterName, kubeConfigPath)
 				gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
@@ -578,40 +607,60 @@ var _ = ginkgo.Describe("Karmadactl top testing", func() {
 				framework.RemovePod(kubeClient, pod.Namespace, pod.Name)
 			})
 
-			// wait for pod and metrics ready
+			// wait for pod ready
 			framework.WaitPodPresentOnClustersFitWith(framework.ClusterNames(), pod.Namespace, pod.Name,
 				func(pod *corev1.Pod) bool {
-					return pod.Status.Phase == corev1.PodRunning
+					return khelper.IsPodReady(pod)
 				})
-			for _, cluster := range framework.ClusterNames() {
-				framework.WaitPodMetricsReady(kubeClient, karmadaClient, cluster, pod.Namespace, pod.Name)
-			}
 		})
 
 		ginkgo.It("Karmadactl top existing pod", func() {
 			ginkgo.By("Karmadactl top existing pod", func() {
-				for _, clusterName := range framework.ClusterNames() {
-					cmd := framework.NewKarmadactlCommand(kubeconfig, karmadaContext, karmadactlPath, pod.Namespace, karmadactlTimeout, "top", "pod", pod.Name, "-n", pod.Namespace, "-C", clusterName)
-					_, err := cmd.ExecOrDie()
-					gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-				}
+				gomega.Eventually(func() error {
+					for _, clusterName := range framework.ClusterNames() {
+						cmd := framework.NewKarmadactlCommand(kubeconfig, karmadaContext, karmadactlPath, pod.Namespace, karmadactlTimeout, "top", "pod", pod.Name, "-n", pod.Namespace, "-C", clusterName)
+						_, err := cmd.ExecOrDie()
+						if err != nil {
+							klog.Infof("Karmadactl top pod(%s/%s) on cluster(%s) failed: %v", pod.Namespace, pod.Name, clusterName, err)
+							return err
+						}
+					}
+					return nil
+				}, metricsCreationDelay, pollInterval).Should(gomega.Succeed())
 			})
 
 			ginkgo.By("Karmadactl top existing pod without setting cluster flag", func() {
-				cmd := framework.NewKarmadactlCommand(kubeconfig, karmadaContext, karmadactlPath, pod.Namespace, karmadactlTimeout, "top", "pod", pod.Name, "-n", pod.Namespace)
-				_, err := cmd.ExecOrDie()
-				gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+				gomega.Eventually(func() error {
+					cmd := framework.NewKarmadactlCommand(kubeconfig, karmadaContext, karmadactlPath, pod.Namespace, karmadactlTimeout, "top", "pod", pod.Name, "-n", pod.Namespace)
+					_, err := cmd.ExecOrDie()
+					if err != nil {
+						klog.Infof("Karmadactl top pod(%s/%s) across all clusters failed: %v", pod.Namespace, pod.Name, err)
+					}
+					return err
+				}, metricsCreationDelay, pollInterval).Should(gomega.Succeed())
 			})
 
 			ginkgo.By("Karmadactl top pod without specific podName", func() {
-				cmd := framework.NewKarmadactlCommand(kubeconfig, karmadaContext, karmadactlPath, pod.Namespace, karmadactlTimeout, "top", "pod", "-A")
-				_, err := cmd.ExecOrDie()
-				gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-				for _, clusterName := range framework.ClusterNames() {
-					cmd := framework.NewKarmadactlCommand(kubeconfig, karmadaContext, karmadactlPath, pod.Namespace, karmadactlTimeout, "top", "pod", "-A", "-C", clusterName)
+				gomega.Eventually(func() error {
+					cmd := framework.NewKarmadactlCommand(kubeconfig, karmadaContext, karmadactlPath, pod.Namespace, karmadactlTimeout, "top", "pod", "-A")
 					_, err := cmd.ExecOrDie()
-					gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-				}
+					if err != nil {
+						klog.Infof("Karmadactl top pod -A across all clusters failed: %v", err)
+					}
+					return err
+				}, metricsCreationDelay, pollInterval).Should(gomega.Succeed())
+
+				gomega.Eventually(func() error {
+					for _, clusterName := range framework.ClusterNames() {
+						cmd := framework.NewKarmadactlCommand(kubeconfig, karmadaContext, karmadactlPath, pod.Namespace, karmadactlTimeout, "top", "pod", "-A", "-C", clusterName)
+						_, err := cmd.ExecOrDie()
+						if err != nil {
+							klog.Infof("Karmadactl top pod -A on cluster(%s) failed: %v", clusterName, err)
+							return err
+						}
+					}
+					return nil
+				}, metricsCreationDelay, pollInterval).Should(gomega.Succeed())
 			})
 		})
 	})
@@ -1252,6 +1301,12 @@ var _ = framework.SerialDescribe("Karmadactl taint testing", ginkgo.Labels{NeedC
 				gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 			})
 
+			ginkgo.By(fmt.Sprintf("wait for CreateExecutionSpaceSucceed event on cluster(%s)", newClusterName), func() {
+				framework.WaitEventFitWith(kubeClient, "default", newClusterName, func(event corev1.Event) bool {
+					return event.Reason == events.EventReasonCreateExecutionSpaceSucceed
+				})
+			})
+
 			ginkgo.By(fmt.Sprintf("wait cluster %s ready", newClusterName), func() {
 				framework.WaitClusterFitWith(controlPlaneClient, newClusterName, func(cluster *clusterv1alpha1.Cluster) bool {
 					return meta.IsStatusConditionPresentAndEqual(cluster.Status.Conditions, clusterv1alpha1.ClusterConditionReady, metav1.ConditionTrue)
@@ -1264,6 +1319,12 @@ var _ = framework.SerialDescribe("Karmadactl taint testing", ginkgo.Labels{NeedC
 						"unjoin", "--cluster-kubeconfig", kubeConfigPath, "--cluster-context", clusterContext, "--cluster-namespace", "karmada-cluster", newClusterName)
 					_, err := cmd.ExecOrDie()
 					gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+				})
+
+				ginkgo.By(fmt.Sprintf("wait for RemoveExecutionSpaceSucceed event on cluster(%s)", newClusterName), func() {
+					framework.WaitEventFitWith(kubeClient, "default", newClusterName, func(event corev1.Event) bool {
+						return event.Reason == events.EventReasonRemoveExecutionSpaceSucceed
+					})
 				})
 
 				ginkgo.By(fmt.Sprintf("Deleting clusters: %s", newClusterName), func() {

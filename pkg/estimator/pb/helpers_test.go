@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func marshalNodeSelector(t *testing.T, ns *corev1.NodeSelector) []byte {
@@ -46,7 +47,6 @@ func makeNodeSelector(key, value string) *corev1.NodeSelector {
 
 func TestNodeClaim_UnmarshalNodeAffinity(t *testing.T) {
 	nsA := makeNodeSelector("zone", "us-east-1")
-	nsB := makeNodeSelector("zone", "eu-west-1")
 
 	tests := []struct {
 		name     string
@@ -67,19 +67,6 @@ func TestNodeClaim_UnmarshalNodeAffinity(t *testing.T) {
 		{
 			name:     "reads from NodeAffinityBytes when set",
 			claim:    &NodeClaim{NodeAffinityBytes: marshalNodeSelector(t, nsA)},
-			expected: nsA,
-		},
-		{
-			name:     "fallback to deprecated NodeAffinity when bytes empty",
-			claim:    &NodeClaim{NodeAffinity: nsB},
-			expected: nsB,
-		},
-		{
-			name: "bytes takes precedence when both fields disagree",
-			claim: &NodeClaim{
-				NodeAffinityBytes: marshalNodeSelector(t, nsA),
-				NodeAffinity:      nsB,
-			},
 			expected: nsA,
 		},
 		{
@@ -137,21 +124,6 @@ func TestNodeClaim_UnmarshalTolerations(t *testing.T) {
 			expected: []corev1.Toleration{tolA, tolB},
 		},
 		{
-			name: "fallback to deprecated Tolerations when bytes empty",
-			claim: &NodeClaim{
-				Tolerations: []*corev1.Toleration{&tolA, &tolB},
-			},
-			expected: []corev1.Toleration{tolA, tolB},
-		},
-		{
-			name: "bytes takes precedence when both fields disagree",
-			claim: &NodeClaim{
-				TolerationsBytes: [][]byte{marshalToleration(t, tolA)},
-				Tolerations:      []*corev1.Toleration{&tolB},
-			},
-			expected: []corev1.Toleration{tolA},
-		},
-		{
 			name: "ordering is preserved in round-trip",
 			claim: &NodeClaim{
 				TolerationsBytes: [][]byte{marshalToleration(t, tolB), marshalToleration(t, tolA)},
@@ -164,13 +136,6 @@ func TestNodeClaim_UnmarshalTolerations(t *testing.T) {
 				TolerationsBytes: [][]byte{[]byte("invalid")},
 			},
 			wantErr: true,
-		},
-		{
-			name: "nil pointer in deprecated field treated as zero value",
-			claim: &NodeClaim{
-				Tolerations: []*corev1.Toleration{nil, &tolA},
-			},
-			expected: []corev1.Toleration{{}, tolA},
 		},
 	}
 
@@ -228,32 +193,6 @@ func TestReplicaRequirements_UnmarshalResourceRequest(t *testing.T) {
 			},
 		},
 		{
-			name: "fallback to deprecated ResourceRequest when bytes empty",
-			req: &ReplicaRequirements{
-				ResourceRequest: map[string]*resource.Quantity{
-					"cpu": &cpu100m,
-				},
-			},
-			expected: corev1.ResourceList{
-				corev1.ResourceCPU: cpu100m,
-			},
-		},
-		{
-			name: "bytes takes precedence when both fields disagree",
-			req: &ReplicaRequirements{
-				ResourceRequestBytes: map[string][]byte{
-					"cpu": marshalQuantity(t, cpu100m),
-				},
-				ResourceRequest: map[string]*resource.Quantity{
-					"cpu":    &mem256Mi,
-					"memory": &mem256Mi,
-				},
-			},
-			expected: corev1.ResourceList{
-				corev1.ResourceCPU: cpu100m,
-			},
-		},
-		{
 			name: "invalid bytes returns error",
 			req: &ReplicaRequirements{
 				ResourceRequestBytes: map[string][]byte{
@@ -261,18 +200,6 @@ func TestReplicaRequirements_UnmarshalResourceRequest(t *testing.T) {
 				},
 			},
 			wantErr: true,
-		},
-		{
-			name: "nil pointer in deprecated field is skipped",
-			req: &ReplicaRequirements{
-				ResourceRequest: map[string]*resource.Quantity{
-					"cpu":    &cpu100m,
-					"memory": nil,
-				},
-			},
-			expected: corev1.ResourceList{
-				corev1.ResourceCPU: cpu100m,
-			},
 		},
 	}
 
@@ -323,32 +250,6 @@ func TestComponentReplicaRequirements_UnmarshalResourceRequest(t *testing.T) {
 			},
 		},
 		{
-			name: "fallback to deprecated ResourceRequest when bytes empty",
-			req: &ComponentReplicaRequirements{
-				ResourceRequest: map[string]*resource.Quantity{
-					"cpu": &cpu100m,
-				},
-			},
-			expected: corev1.ResourceList{
-				corev1.ResourceCPU: cpu100m,
-			},
-		},
-		{
-			name: "bytes takes precedence when both fields disagree",
-			req: &ComponentReplicaRequirements{
-				ResourceRequestBytes: map[string][]byte{
-					"cpu": marshalQuantity(t, cpu100m),
-				},
-				ResourceRequest: map[string]*resource.Quantity{
-					"cpu":    &mem256Mi,
-					"memory": &mem256Mi,
-				},
-			},
-			expected: corev1.ResourceList{
-				corev1.ResourceCPU: cpu100m,
-			},
-		},
-		{
 			name: "invalid bytes returns error",
 			req: &ComponentReplicaRequirements{
 				ResourceRequestBytes: map[string][]byte{
@@ -357,18 +258,6 @@ func TestComponentReplicaRequirements_UnmarshalResourceRequest(t *testing.T) {
 			},
 			wantErr: true,
 		},
-		{
-			name: "nil pointer in deprecated field is skipped",
-			req: &ComponentReplicaRequirements{
-				ResourceRequest: map[string]*resource.Quantity{
-					"cpu":    &cpu100m,
-					"memory": nil,
-				},
-			},
-			expected: corev1.ResourceList{
-				corev1.ResourceCPU: cpu100m,
-			},
-		},
 	}
 
 	for _, tt := range tests {
@@ -376,6 +265,67 @@ func TestComponentReplicaRequirements_UnmarshalResourceRequest(t *testing.T) {
 			got, err := tt.req.UnmarshalResourceRequest()
 			if tt.wantErr {
 				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+func TestVictimCandidate_SetPodSelectorsClears(t *testing.T) {
+	for _, selectors := range [][]metav1.LabelSelector{nil, {}} {
+		candidate := &VictimCandidate{PodSelectorBytes: [][]byte{[]byte("old selector")}}
+		require.NoError(t, candidate.SetPodSelectors(selectors))
+		assert.Nil(t, candidate.PodSelectorBytes)
+	}
+}
+
+func TestVictimCandidate_UnmarshalPodSelectors(t *testing.T) {
+	selector := metav1.LabelSelector{
+		MatchLabels: map[string]string{"app": "example"},
+		MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key: "role", Operator: metav1.LabelSelectorOpIn, Values: []string{"manager", "worker"},
+		}},
+	}
+	data, err := selector.Marshal()
+	require.NoError(t, err)
+
+	tests := []struct {
+		name      string
+		candidate *VictimCandidate
+		expected  []metav1.LabelSelector
+		wantErr   bool
+	}{
+		{
+			name:      "decodes Kubernetes protobuf selectors in order",
+			candidate: &VictimCandidate{PodSelectorBytes: [][]byte{data, nil}},
+			expected:  []metav1.LabelSelector{selector, {}},
+		},
+		{
+			name: "nil receiver",
+		},
+		{
+			name:      "no selectors",
+			candidate: &VictimCandidate{},
+		},
+		{
+			name:      "empty selector is preserved for caller validation",
+			candidate: &VictimCandidate{PodSelectorBytes: [][]byte{nil}},
+			expected:  []metav1.LabelSelector{{}},
+		},
+		{
+			name:      "malformed selector returns no partial result",
+			candidate: &VictimCandidate{PodSelectorBytes: [][]byte{nil, []byte("invalid")}},
+			wantErr:   true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.candidate.UnmarshalPodSelectors()
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, got)
 				return
 			}
 			require.NoError(t, err)

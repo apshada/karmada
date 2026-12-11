@@ -18,11 +18,14 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"google.golang.org/grpc/metadata"
+	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	clusterv1alpha1 "github.com/karmada-io/karmada/pkg/apis/cluster/v1alpha1"
 	workv1alpha2 "github.com/karmada-io/karmada/pkg/apis/work/v1alpha2"
@@ -55,15 +58,14 @@ func NewSchedulerEstimator(cache *SchedulerEstimatorCache, timeout time.Duration
 // MaxAvailableReplicas estimates the maximum replicas that can be applied to the target cluster by calling karmada-scheduler-estimator.
 func (se *SchedulerEstimator) MaxAvailableReplicas(
 	parentCtx context.Context,
-	clusters []*clusterv1alpha1.Cluster,
-	replicaRequirements *workv1alpha2.ReplicaRequirements,
+	req ReplicaEstimationRequest,
 ) ([]workv1alpha2.TargetCluster, error) {
-	clusterNames := make([]string, len(clusters))
-	for i, cluster := range clusters {
+	clusterNames := make([]string, len(req.Clusters))
+	for i, cluster := range req.Clusters {
 		clusterNames[i] = cluster.Name
 	}
 	return getClusterReplicasConcurrently(parentCtx, clusterNames, se.timeout, func(ctx context.Context, cluster string) (int32, error) {
-		return se.maxAvailableReplicas(ctx, cluster, replicaRequirements.DeepCopy())
+		return se.maxAvailableReplicas(ctx, cluster, req.ReplicaRequirements, req.AssumedWorkloads[cluster])
 	})
 }
 
@@ -73,8 +75,87 @@ func (se *SchedulerEstimator) MaxAvailableComponentSets(
 	req ComponentSetEstimationRequest,
 ) ([]ComponentSetEstimationResponse, error) {
 	return getClusterComponentSetsConcurrently(parentCtx, req.Clusters, se.timeout, func(ctx context.Context, cluster string) (int32, error) {
-		return se.maxAvailableComponentSets(ctx, cluster, req.Namespace, req.Components)
+		components := getScaleUpComponentDeltas(req.Components, req.ScheduledClusters, cluster)
+		if len(components) == 0 {
+			// No additional replicas need to be placed.
+			return 1, nil
+		}
+		return se.maxAvailableComponentSets(ctx, cluster, req.Namespace, components, req.AssumedWorkloads[cluster])
 	})
+}
+
+// SelectVictims calls the target cluster's estimator with the configured timeout.
+// Errors return no usable result; infeasibility is a successful response with Feasible=false.
+func (se *SchedulerEstimator) SelectVictims(parentCtx context.Context, req VictimSelectionRequest) (VictimSelectionResponse, error) {
+	if u, ok := parentCtx.Value(util.ContextKeyObject).(string); ok {
+		parentCtx = metadata.AppendToOutgoingContext(parentCtx, string(util.ContextKeyObject), u)
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, se.timeout)
+	defer cancel()
+
+	client, err := se.cache.GetClient(req.Cluster)
+	if err != nil {
+		return VictimSelectionResponse{}, fmt.Errorf("SelectVictims cluster(%s): %w", req.Cluster, err)
+	}
+	components, err := toPBComponents(req.PreemptorComponents)
+	if err != nil {
+		return VictimSelectionResponse{}, fmt.Errorf("SelectVictims cluster(%s): convert preemptor components: %w", req.Cluster, err)
+	}
+	pbReq := &pb.SelectVictimsRequest{
+		Cluster:             req.Cluster,
+		PreemptorNamespace:  req.PreemptorNamespace,
+		PreemptorComponents: components,
+		Candidates:          make([]*pb.VictimCandidate, len(req.Candidates)),
+	}
+	for i, candidate := range req.Candidates {
+		pbCandidate := &pb.VictimCandidate{
+			BindingName: candidate.Binding.Name,
+			Namespace:   candidate.Binding.Namespace,
+		}
+		if err := pbCandidate.SetPodSelectors(candidate.PodSelectors); err != nil {
+			return VictimSelectionResponse{}, fmt.Errorf("SelectVictims cluster(%s): convert candidate %s: %w", req.Cluster, candidate.Binding, err)
+		}
+		pbReq.Candidates[i] = pbCandidate
+	}
+	res, err := client.SelectVictims(ctx, pbReq)
+	if err != nil {
+		return VictimSelectionResponse{}, fmt.Errorf("SelectVictims cluster(%s): %w", req.Cluster, err)
+	}
+	result, err := fromPBVictimSelectionResponse(res, req.Candidates)
+	if err != nil {
+		return VictimSelectionResponse{}, fmt.Errorf("SelectVictims cluster(%s): invalid response: %w", req.Cluster, err)
+	}
+	return result, nil
+}
+
+func fromPBVictimSelectionResponse(res *pb.SelectVictimsResponse, candidates []VictimCandidate) (VictimSelectionResponse, error) {
+	if res == nil {
+		return VictimSelectionResponse{}, errors.New("nil response")
+	}
+	if !res.Feasible && len(res.SelectedVictims) > 0 {
+		return VictimSelectionResponse{}, errors.New("infeasible response contains selected victims")
+	}
+	candidateBindings := sets.New[types.NamespacedName]()
+	for _, candidate := range candidates {
+		candidateBindings.Insert(candidate.Binding)
+	}
+	selectedBindings := sets.New[types.NamespacedName]()
+	result := VictimSelectionResponse{Feasible: res.Feasible}
+	for _, victim := range res.SelectedVictims {
+		if victim == nil {
+			return VictimSelectionResponse{}, errors.New("nil victim")
+		}
+		binding := types.NamespacedName{Namespace: victim.Namespace, Name: victim.BindingName}
+		if !candidateBindings.Has(binding) {
+			return VictimSelectionResponse{}, fmt.Errorf("unknown victim %s", binding)
+		}
+		if selectedBindings.Has(binding) {
+			return VictimSelectionResponse{}, fmt.Errorf("duplicate victim %s", binding)
+		}
+		selectedBindings.Insert(binding)
+		result.SelectedVictims = append(result.SelectedVictims, binding)
+	}
+	return result, nil
 }
 
 // GetUnschedulableReplicas gets the unschedulable replicas which belong to a specified workload by calling karmada-scheduler-estimator.
@@ -89,34 +170,35 @@ func (se *SchedulerEstimator) GetUnschedulableReplicas(
 	})
 }
 
-func (se *SchedulerEstimator) maxAvailableComponentSets(ctx context.Context, cluster string, namespace string, components []workv1alpha2.Component) (int32, error) {
+func (se *SchedulerEstimator) maxAvailableComponentSets(ctx context.Context, cluster string, namespace string, components []workv1alpha2.Component, assumedWorkloads []AssumedWorkload) (int32, error) {
 	client, err := se.cache.GetClient(cluster)
+	if err != nil {
+		return 0, err
+	}
+
+	pbComponents, err := toPBComponents(components)
 	if err != nil {
 		return 0, err
 	}
 
 	pbReq := &pb.MaxAvailableComponentSetsRequest{
 		Cluster:    cluster,
-		Components: make([]*pb.Component, 0, len(components)),
+		Components: pbComponents,
 		Namespace:  namespace,
 	}
 
-	for _, comp := range components {
-		// Deep-copy so that pointer is not shared between goroutines
-		var cr *workv1alpha2.ComponentReplicaRequirements
-		if comp.ReplicaRequirements != nil {
-			cr = comp.ReplicaRequirements.DeepCopy()
+	if len(assumedWorkloads) > 0 {
+		pbReq.AssumedWorkloads = make([]*pb.AssumedWorkload, len(assumedWorkloads))
+		for i, aw := range assumedWorkloads {
+			awComponents, err := toPBComponents(aw.Components)
+			if err != nil {
+				return 0, err
+			}
+			pbReq.AssumedWorkloads[i] = &pb.AssumedWorkload{
+				Namespace:  aw.Namespace,
+				Components: awComponents,
+			}
 		}
-
-		replicaRequirements, err := toPBReplicaRequirements(cr)
-		if err != nil {
-			return 0, err
-		}
-		pbReq.Components = append(pbReq.Components, &pb.Component{
-			Name:                comp.Name,
-			Replicas:            comp.Replicas,
-			ReplicaRequirements: replicaRequirements,
-		})
 	}
 
 	res, err := client.MaxAvailableComponentSets(ctx, pbReq)
@@ -124,6 +206,32 @@ func (se *SchedulerEstimator) maxAvailableComponentSets(ctx context.Context, clu
 		return 0, fmt.Errorf("gRPC request cluster(%s) estimator error when calling MaxAvailableComponentSets: %v", cluster, err)
 	}
 	return res.MaxSets, nil
+}
+
+// toPBComponents converts a slice of API Component objects to their protobuf
+// representation. Returns nil when the input is empty to avoid empty objects
+// in serialized output.
+func toPBComponents(components []workv1alpha2.Component) ([]*pb.Component, error) {
+	if len(components) == 0 {
+		return nil, nil
+	}
+	out := make([]*pb.Component, len(components))
+	for i, comp := range components {
+		var cr *workv1alpha2.ComponentReplicaRequirements
+		if comp.ReplicaRequirements != nil {
+			cr = comp.ReplicaRequirements.DeepCopy()
+		}
+		replicaRequirements, err := toPBReplicaRequirements(cr)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = &pb.Component{
+			Name:                comp.Name,
+			Replicas:            comp.Replicas,
+			ReplicaRequirements: replicaRequirements,
+		}
+	}
+	return out, nil
 }
 
 // toPBReplicaRequirements converts the API ComponentReplicaRequirements to the pb.ComponentReplicaRequirements pointer.
@@ -151,7 +259,7 @@ func toPBReplicaRequirements(cr *workv1alpha2.ComponentReplicaRequirements) (*pb
 	return out, nil
 }
 
-func (se *SchedulerEstimator) maxAvailableReplicas(ctx context.Context, cluster string, replicaRequirements *workv1alpha2.ReplicaRequirements) (int32, error) {
+func (se *SchedulerEstimator) maxAvailableReplicas(ctx context.Context, cluster string, replicaRequirements *workv1alpha2.ReplicaRequirements, assumedWorkloads []AssumedWorkload) (int32, error) {
 	client, err := se.cache.GetClient(cluster)
 	if err != nil {
 		return UnauthenticReplica, err
@@ -178,6 +286,16 @@ func (se *SchedulerEstimator) maxAvailableReplicas(ctx context.Context, cluster 
 			if err = req.ReplicaRequirements.NodeClaim.SetTolerations(replicaRequirements.NodeClaim.Tolerations); err != nil {
 				return UnauthenticReplica, err
 			}
+		}
+	}
+	if len(assumedWorkloads) > 0 {
+		req.AssumedWorkloads = make([]*pb.AssumedWorkload, 0, len(assumedWorkloads))
+		for _, aw := range assumedWorkloads {
+			pbAW, err := toAssumedWorkload(aw)
+			if err != nil {
+				return UnauthenticReplica, err
+			}
+			req.AssumedWorkloads = append(req.AssumedWorkloads, pbAW)
 		}
 	}
 	res, err := client.MaxAvailableReplicas(ctx, req)
@@ -267,4 +385,24 @@ func getClusterComponentSetsConcurrently(
 		}
 	}
 	return results, utilerrors.AggregateGoroutines(funcs...)
+}
+
+// toAssumedWorkload converts an AssumedWorkload client value to its pb wire representation.
+func toAssumedWorkload(aw AssumedWorkload) (*pb.AssumedWorkload, error) {
+	out := &pb.AssumedWorkload{
+		Namespace:  aw.Namespace,
+		Components: make([]*pb.Component, 0, len(aw.Components)),
+	}
+	for _, comp := range aw.Components {
+		reqs, err := toPBReplicaRequirements(comp.ReplicaRequirements)
+		if err != nil {
+			return nil, err
+		}
+		out.Components = append(out.Components, &pb.Component{
+			Name:                comp.Name,
+			Replicas:            comp.Replicas,
+			ReplicaRequirements: reqs,
+		})
+	}
+	return out, nil
 }

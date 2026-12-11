@@ -387,7 +387,7 @@ func (d *ResourceDetector) LookForMatchedPolicy(object *unstructured.Unstructure
 	policyList := &policyv1alpha1.PropagationPolicyList{}
 	err := d.Client.List(context.TODO(), policyList, &client.ListOptions{
 		Namespace:             objectKey.Namespace,
-		UnsafeDisableDeepCopy: ptr.To(true),
+		UnsafeDisableDeepCopy: new(true),
 	})
 	if err != nil {
 		klog.Errorf("Failed to list propagation policy: %v", err)
@@ -414,7 +414,7 @@ func (d *ResourceDetector) LookForMatchedClusterPolicy(object *unstructured.Unst
 	klog.V(2).Infof("Attempts to match cluster policy for resource(%s)", objectKey)
 	policyList := &policyv1alpha1.ClusterPropagationPolicyList{}
 	err := d.Client.List(context.TODO(), policyList, &client.ListOptions{
-		UnsafeDisableDeepCopy: ptr.To(true),
+		UnsafeDisableDeepCopy: new(true),
 	})
 	if err != nil {
 		klog.Errorf("Failed to list cluster propagation policy: %v", err)
@@ -491,6 +491,7 @@ func (d *ResourceDetector) ApplyPolicy(object *unstructured.Unstructured, object
 			bindingCopy.Spec.ReplicaRequirements = binding.Spec.ReplicaRequirements
 			bindingCopy.Spec.Replicas = binding.Spec.Replicas
 			bindingCopy.Spec.Components = binding.Spec.Components
+			bindingCopy.Spec.PodSelector = binding.Spec.PodSelector
 			bindingCopy.Spec.PropagateDeps = binding.Spec.PropagateDeps
 			bindingCopy.Spec.SchedulerName = binding.Spec.SchedulerName
 			bindingCopy.Spec.Placement = binding.Spec.Placement
@@ -584,6 +585,7 @@ func (d *ResourceDetector) ApplyClusterPolicy(object *unstructured.Unstructured,
 				bindingCopy.Spec.ReplicaRequirements = binding.Spec.ReplicaRequirements
 				bindingCopy.Spec.Replicas = binding.Spec.Replicas
 				bindingCopy.Spec.Components = binding.Spec.Components
+				bindingCopy.Spec.PodSelector = binding.Spec.PodSelector
 				bindingCopy.Spec.PropagateDeps = binding.Spec.PropagateDeps
 				bindingCopy.Spec.SchedulerName = binding.Spec.SchedulerName
 				bindingCopy.Spec.Placement = binding.Spec.Placement
@@ -636,6 +638,7 @@ func (d *ResourceDetector) ApplyClusterPolicy(object *unstructured.Unstructured,
 				bindingCopy.Spec.ReplicaRequirements = binding.Spec.ReplicaRequirements
 				bindingCopy.Spec.Replicas = binding.Spec.Replicas
 				bindingCopy.Spec.Components = binding.Spec.Components
+				bindingCopy.Spec.PodSelector = binding.Spec.PodSelector
 				bindingCopy.Spec.SchedulerName = binding.Spec.SchedulerName
 				bindingCopy.Spec.Placement = binding.Spec.Placement
 				bindingCopy.Spec.Failover = binding.Spec.Failover
@@ -875,8 +878,10 @@ func (d *ResourceDetector) BuildResourceBinding(object *unstructured.Unstructure
 			}
 			bindingSchedulePriority = &workv1alpha2.SchedulePriority{
 				Priority: kubePriorityClass.Value,
-				// TODO add preemptionpolicy
-				// PreemptionPolicy: kubePriorityClass.PreemptionPolicy,
+			}
+			if features.PriorityBasedPreemptiveSchedulingEnabled() && kubePriorityClass.PreemptionPolicy != nil &&
+				*kubePriorityClass.PreemptionPolicy == corev1.PreemptLowerPriority {
+				bindingSchedulePriority.PreemptionPolicy = ptr.To(workv1alpha2.PreemptLowerPriority)
 			}
 		case policyv1alpha1.PodPriorityClass:
 			return nil, fmt.Errorf("priority class source is PodPriorityClass, but PodPriorityClass is not supported yet")
@@ -991,6 +996,20 @@ func (d *ResourceDetector) OnPropagationPolicyAdd(obj any, isInInitialList bool)
 
 // OnPropagationPolicyUpdate handles object update event and push the object to queue.
 func (d *ResourceDetector) OnPropagationPolicyUpdate(oldObj, newObj any) {
+	oldPolicyObj := oldObj.(*policyv1alpha1.PropagationPolicy)
+	policyObj := newObj.(*policyv1alpha1.PropagationPolicy)
+
+	// When karmada-apiserver restarts, the reflector's watch stream may break and the list/watch cycle is re-established.
+	// The reflector may resume the watch from the last observed resourceVersion, but the apiserver can return a too old resource version error,
+	// causing the reflector to relist objects.
+	// After the relist, the reflector will produce Replaced deltas to DeltaFIFO, which are surfaced as update callbacks
+	// when the object already exists in the local store.
+	// For this controller path, an unchanged generation means no spec change relevant to reconciliation,
+	// so skip enqueuing to avoid unnecessary reconciles.
+	if oldPolicyObj.Generation == policyObj.Generation {
+		klog.V(4).Infof("Skip enqueue PropagationPolicy(%s/%s) since generation is not changed.", policyObj.Namespace, policyObj.Name)
+		return
+	}
 	d.policyReconcileWorker.Enqueue(newObj)
 
 	// Temporary solution of corner case: After the priority(.spec.priority) of
@@ -1008,8 +1027,6 @@ func (d *ResourceDetector) OnPropagationPolicyUpdate(oldObj, newObj any) {
 	// a status, in that case we can record the observed priority(.status.observedPriority)
 	// which can be used to detect priority changes during reconcile logic.
 	if features.FeatureGate.Enabled(features.PolicyPreemption) {
-		oldPolicyObj := oldObj.(*policyv1alpha1.PropagationPolicy)
-		policyObj := newObj.(*policyv1alpha1.PropagationPolicy)
 		if policyObj.ExplicitPriority() < oldPolicyObj.ExplicitPriority() {
 			d.HandleDeprioritizedPropagationPolicy(*oldPolicyObj, *policyObj)
 		}
@@ -1066,6 +1083,21 @@ func (d *ResourceDetector) OnClusterPropagationPolicyAdd(obj any, isInInitialLis
 
 // OnClusterPropagationPolicyUpdate handles object update event and push the object to queue.
 func (d *ResourceDetector) OnClusterPropagationPolicyUpdate(oldObj, newObj any) {
+	oldPolicy := oldObj.(*policyv1alpha1.ClusterPropagationPolicy)
+	policyObj := newObj.(*policyv1alpha1.ClusterPropagationPolicy)
+
+	// When karmada-apiserver restarts, the reflector's watch stream may break and the list/watch cycle is re-established.
+	// The reflector may resume the watch from the last observed resourceVersion, but the apiserver can return a too old resource version error,
+	// causing the reflector to relist objects.
+	// After the relist, the reflector will produce Replaced deltas to DeltaFIFO, which are surfaced as update callbacks
+	// when the object already exists in the local store.
+	// For this controller path, an unchanged generation means no spec change relevant to reconciliation,
+	// so skip enqueuing to avoid unnecessary reconciles.
+	if oldPolicy.Generation == policyObj.Generation {
+		klog.V(4).Infof("Skip enqueue ClusterPropagationPolicy(%s) since generation is not changed.", policyObj.Name)
+		return
+	}
+
 	d.clusterPolicyReconcileWorker.Enqueue(newObj)
 
 	// Temporary solution of corner case: After the priority(.spec.priority) of
@@ -1083,8 +1115,6 @@ func (d *ResourceDetector) OnClusterPropagationPolicyUpdate(oldObj, newObj any) 
 	// a status, in that case we can record the observed priority(.status.observedPriority)
 	// which can be used to detect priority changes during reconcile logic.
 	if features.FeatureGate.Enabled(features.PolicyPreemption) {
-		oldPolicy := oldObj.(*policyv1alpha1.ClusterPropagationPolicy)
-		policyObj := newObj.(*policyv1alpha1.ClusterPropagationPolicy)
 		if policyObj.ExplicitPriority() < oldPolicy.ExplicitPriority() {
 			d.HandleDeprioritizedClusterPropagationPolicy(*oldPolicy, *policyObj)
 		}
@@ -1506,9 +1536,41 @@ func (d *ResourceDetector) applyReplicaInterpretation(object *unstructured.Unstr
 
 		spec.Replicas = replicas
 		spec.ReplicaRequirements = replicaRequirements
+		spec.PodSelector = d.interpretPodSelector(object)
 	}
 
 	return nil
+}
+
+// interpretPodSelector returns the label selector that identifies the Pods derived from the object.
+// The pod selector is not a prerequisite for scheduling, so it returns nil rather than an error when
+// the selector is unavailable. A binding without pod selector is never selected as a preemption victim.
+func (d *ResourceDetector) interpretPodSelector(object *unstructured.Unstructured) *metav1.LabelSelector {
+	gvk := object.GroupVersionKind()
+	if !features.PriorityBasedPreemptiveSchedulingEnabled() || !d.ResourceInterpreter.HookEnabled(gvk, configv1alpha1.InterpreterOperationInterpretPodSelector) {
+		return nil
+	}
+
+	selector, err := d.ResourceInterpreter.GetPodSelector(object)
+	if err == nil && selector != nil {
+		_, err = metav1.LabelSelectorAsSelector(selector)
+	}
+	if err != nil {
+		klog.Errorf("Failed to get pod selector for %s(%s): %v", gvk, object.GetName(), err)
+		d.EventRecorder.Event(object, corev1.EventTypeWarning, events.EventReasonGetPodSelectorFailed, err.Error())
+		return nil
+	}
+
+	if selector == nil {
+		return nil
+	}
+
+	// An empty selector matches every Pod in the namespace, so it must not be stored.
+	if len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0 {
+		klog.Warningf("Ignored the empty pod selector of %s(%s/%s) as it matches all Pods in the namespace", gvk, object.GetNamespace(), object.GetName())
+		return nil
+	}
+	return selector
 }
 
 // enqueueResourceTemplateForPolicyChange enqueues a resource template key for reconciliation in response to a

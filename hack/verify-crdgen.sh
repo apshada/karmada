@@ -24,8 +24,8 @@ DIFFROOT="${SCRIPT_ROOT}/charts/karmada/_crds/bases"
 TMP_DIFFROOT="${SCRIPT_ROOT}/_tmp/charts/karmada/_crds/bases"
 DIFFEXAMPLES="${SCRIPT_ROOT}/examples/customresourceinterpreter/apis"
 TMP_DIFFEXAMPLES="${SCRIPT_ROOT}/_tmp/examples/customresourceinterpreter/apis"
-DIFFOPERATOR="${SCRIPT_ROOT}/charts/karmada-operator/crds"
-TMP_DIFFOPERATOR="${SCRIPT_ROOT}/_tmp/charts/karmada-operator/crds"
+DIFFOPERATOR="${SCRIPT_ROOT}/charts/karmada-operator/templates/crd-operator.karmada.io_karmadas.yaml"
+TMP_DIFFOPERATOR="${SCRIPT_ROOT}/_tmp/charts/karmada-operator/templates/crd-operator.karmada.io_karmadas.yaml"
 _tmp="${SCRIPT_ROOT}/_tmp"
 
 cleanup() {
@@ -41,15 +41,15 @@ cp -a "${DIFFROOT}"/* "${TMP_DIFFROOT}"
 mkdir -p "${TMP_DIFFEXAMPLES}"
 cp -a "${DIFFEXAMPLES}"/* "${TMP_DIFFEXAMPLES}"
 
-mkdir -p "${TMP_DIFFOPERATOR}"
-cp -a "${DIFFOPERATOR}"/* "${TMP_DIFFOPERATOR}"
+mkdir -p "$(dirname "${TMP_DIFFOPERATOR}")"
+cp -a "${DIFFOPERATOR}" "${TMP_DIFFOPERATOR}"
 
 bash "${SCRIPT_ROOT}/hack/update-crdgen.sh"
 echo "diffing ${DIFFROOT} against freshly generated files"
 
 ret=0
 
-diff -Naupr "${DIFFROOT}" "${TMP_DIFFROOT}" || ret=$?
+diff -Naupr "${TMP_DIFFROOT}" "${DIFFROOT}" || ret=$?
 cp -a "${TMP_DIFFROOT}"/* "${DIFFROOT}"
 if [[ $ret -eq 0 ]]
 then
@@ -63,7 +63,7 @@ echo "diffing ${DIFFEXAMPLES} against freshly generated files"
 
 ret=0
 
-diff -Naupr "${DIFFEXAMPLES}" "${TMP_DIFFEXAMPLES}" || ret=$?
+diff -Naupr "${TMP_DIFFEXAMPLES}" "${DIFFEXAMPLES}" || ret=$?
 cp -a "${TMP_DIFFEXAMPLES}"/* "${DIFFEXAMPLES}"
 if [[ $ret -eq 0 ]]
 then
@@ -73,8 +73,8 @@ else
   exit 1
 fi
 
-diff -Naupr "${DIFFOPERATOR}" "${TMP_DIFFOPERATOR}" || ret=$?
-cp -a "${TMP_DIFFOPERATOR}"/* "${DIFFOPERATOR}"
+diff -Naupr "${TMP_DIFFOPERATOR}" "${DIFFOPERATOR}" || ret=$?
+cp -a "${TMP_DIFFOPERATOR}" "${DIFFOPERATOR}"
 if [[ $ret -eq 0 ]]
 then
   echo "${DIFFOPERATOR} up to date."
